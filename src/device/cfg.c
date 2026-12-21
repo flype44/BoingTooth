@@ -537,10 +537,16 @@ static void ensure_dir(const char *path)
         UnLock(lock);
 }
 
+/* ENVARC: gets the safe write: a .tmp file renamed over the old one. ENV: is
+   rewritten in place: on AmigaOS 3.2 RAM:ENV is a link to ENVARC:, and there a
+   Rename onto a name just deleted fails with ERROR_OBJECT_EXISTS (measured
+   with dos.library 47.30). */
 BTErr cfg_write_file(CONST_STRPTR path, const struct BTConfig *c)
 {
     char text[1536];
     char tmp[140];
+    const char *target = (const char *)path;
+    BOOL in_place = strncmp((const char *)path, "ENV:", 4) == 0;
     ULONG n;
     BPTR fh;
     BOOL ok;
@@ -549,17 +555,21 @@ BTErr cfg_write_file(CONST_STRPTR path, const struct BTConfig *c)
         return BTERR_BADPARAM;
     ensure_dir((const char *)path);
     snprintf(tmp, sizeof(tmp), "%s.tmp", (const char *)path);
+    if (!in_place)
+        target = tmp;
     n = build_text(text, sizeof(text), c);
-    fh = Open(tmp, MODE_NEWFILE);
+    fh = Open((CONST_STRPTR)target, MODE_NEWFILE);
     if (!fh)
         return BTERR_FILE;
     ok = Write(fh, text, (LONG)n) == (LONG)n;
     if (!Close(fh))
         ok = FALSE;
     if (!ok) {
-        DeleteFile(tmp);
+        DeleteFile((CONST_STRPTR)target);
         return BTERR_FILE;
     }
+    if (in_place)
+        return BT_OK;
     DeleteFile((STRPTR)path);
     if (!Rename(tmp, (STRPTR)path)) {
         DeleteFile(tmp);

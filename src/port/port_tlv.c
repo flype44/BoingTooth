@@ -197,9 +197,15 @@ static BOOL tlv_flush(BPTR fh, ULONG *fill)
     return ok;
 }
 
-static BOOL tlv_write_file(const char *path)
+/* Writes the entries to path. ENVARC: gets the safe write: a .new file, then
+   renamed over the old one, kept as .bak until then. ENV: is rewritten in
+   place: on AmigaOS 3.2 RAM:ENV is a link to ENVARC:, and there a Rename onto
+   a name just deleted or renamed away fails with ERROR_OBJECT_EXISTS (measured
+   with dos.library 47.30); ENVARC: holds the copy that survives a reboot. */
+static BOOL tlv_write_file(const char *path, BOOL in_place)
 {
     char tmp[64], bak[64];
+    const char *target = path;
     BPTR fh;
     struct TlvEntry *e;
     ULONG fill = 0;
@@ -207,7 +213,9 @@ static BOOL tlv_write_file(const char *path)
 
     snprintf(tmp, sizeof(tmp), "%s.new", path);
     snprintf(bak, sizeof(bak), "%s.bak", path);
-    fh = Open((CONST_STRPTR)tmp, MODE_NEWFILE);
+    if (!in_place)
+        target = tmp;
+    fh = Open((CONST_STRPTR)target, MODE_NEWFILE);
     if (fh == 0)
         return FALSE;
     memcpy(wbuf, magic, TLV_HEADER_LEN);
@@ -227,9 +235,11 @@ static BOOL tlv_write_file(const char *path)
     if (!Close(fh))
         ok = FALSE;
     if (!ok) {
-        DeleteFile((CONST_STRPTR)tmp);
+        DeleteFile((CONST_STRPTR)target);
         return FALSE;
     }
+    if (in_place)
+        return TRUE;
     DeleteFile((CONST_STRPTR)bak);
     Rename((CONST_STRPTR)path, (CONST_STRPTR)bak);      /* absent on the first save */
     if (!Rename((CONST_STRPTR)tmp, (CONST_STRPTR)path)) {
@@ -247,8 +257,8 @@ static void tlv_save(void)
     BOOL ok_env, ok_arc;
 
     me->pr_WindowPtr = (APTR)-1;
-    ok_env = tlv_write_file(path_env);
-    ok_arc = tlv_write_file(path_envarc);
+    ok_env = tlv_write_file(path_env, TRUE);
+    ok_arc = tlv_write_file(path_envarc, FALSE);
     me->pr_WindowPtr = old_win;
     tlv_update_info();
     if (ok_env && ok_arc) {
