@@ -299,6 +299,7 @@ CONST_STRPTR hw_model_name(UBYTE model);
 /* ---- hw_dt.c ---- */
 BTErr hw_dt_probe(struct HWPlatform *p);        /* any SoC: picks the BCM2712 probe itself */
 BOOL  hw_dt_is_bcm2712(void);                   /* /emu68/bcm2712-mmio exists */
+BOOL  hw_dt_get_revision(ULONG *rev);           /* /system/linux,revision */
 ULONG hw_dt_bus_to_cpu(const struct HWPlatform *p, ULONG bus);
 ULONG hw_dt_bus_for_dma(const struct HWPlatform *p, ULONG cpu, ULONG len);
 

@@ -206,6 +206,25 @@ BOOL hw_dt_is_bcm2712(void)
     return TRUE;
 }
 
+/* /system/linux,revision: the board revision code that the firmware puts in
+   the tree, the same value as the mailbox tag 0x00010002 */
+BOOL hw_dt_get_revision(ULONG *rev)
+{
+    APTR key;
+    BOOL ok;
+
+    DeviceTreeBase = hw.dt_base;
+    if (DeviceTreeBase == NULL)
+        return FALSE;
+
+    key = DT_OpenKey((CONST_STRPTR)"/system");
+    if (key == NULL)
+        return FALSE;
+    ok = dt_u32(key, "linux,revision", 0, rev) && *rev != 0;
+    DT_CloseKey(key);
+    return ok;
+}
+
 static void dt_read_windows(void)
 {
     APTR key = DT_OpenKey((CONST_STRPTR)DT_BCM2712_MMIO);

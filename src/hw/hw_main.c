@@ -416,21 +416,17 @@ BTErr hw_init(void)
     AddSemaphore(&hw.guard);
     Permit();
 
-    /* Resources */
-    if (!hw_mbox_open())
-    {
-        HW_LOG(BTLOG_ERROR, "mailbox.resource not found");
-        err = BTERR_NOMEM;
-        goto fail;
-    }
-
+    /* Resources. mailbox.resource is needed on the BCM2837 and BCM2711 only
+       (PL011 clock, GPIO expander, DMA channels): the BCM2712 path takes
+       everything from the device tree, and its Emu68 ROM may not hold it. */
+    hw_mbox_open();
     hw.dt_base = OpenResource((CONST_STRPTR)"devicetree.resource");
 
-    /* Board */
-    if (hw_mbox_get_revision(&rev))
+    /* Board: the revision from the device tree, else from the firmware */
+    if (hw_dt_get_revision(&rev) || hw_mbox_get_revision(&rev))
         p->revision = rev;
     else
-        HW_LOG(BTLOG_WARN, "board revision not available from the firmware");
+        HW_LOG(BTLOG_WARN, "board revision not available (device tree, mailbox)");
 
     entry = (rev != 0) ? hw_model_lookup(rev) : NULL;
     if (entry != NULL)
@@ -451,6 +447,13 @@ BTErr hw_init(void)
         hw.flags |= HWF_DT;
 
     hw_merge(entry);
+
+    if (p->soc != HW_SOC_BCM2712 && hw.mb_base == NULL)
+    {
+        HW_LOG(BTLOG_ERROR, "mailbox.resource not found");
+        err = BTERR_NOMEM;
+        goto fail;
+    }
 
     if (p->soc == HW_SOC_BCM2712)
     {
