@@ -173,6 +173,21 @@ target_link_libraries(bt_prefs btcommon amiga gcc)
 set_target_properties(bt_prefs PROPERTIES OUTPUT_NAME BoingTooth SUFFIX ""
                       RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Prefs)
 
+# ---- C:BTProbeCM5 (branch cm5-experimental: BCM2712 hardware probe, not installed) ------------
+bt_verstring(PROBE_VER "BTProbeCM5")
+add_executable(bt_probecm5 tools/entry.S tools/startup.c tools/btprobecm5.c)
+bt_options(bt_probecm5)
+target_compile_options(bt_probecm5 PRIVATE ${BT_WARN})
+target_compile_definitions(bt_probecm5 PRIVATE ${PROBE_VER_DEFINES})
+target_include_directories(bt_probecm5 PRIVATE tools src/common include)
+target_link_options(bt_probecm5 PRIVATE ${BT_LDFLAGS})
+target_link_libraries(bt_probecm5 btcommon bt_devicetree_headers bt_gic400_headers amiga gcc)
+if(TARGET bt_devicetree_headers_gen)
+    add_dependencies(bt_probecm5 bt_devicetree_headers_gen)
+endif()
+set_target_properties(bt_probecm5 PROPERTIES OUTPUT_NAME BTProbeCM5 SUFFIX ""
+                      RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/C)
+
 # ---- C:BTObex (P8, file exchange) ------------------------------------------------------------
 # BTstack's OBEX files are compiled into the program with obex/btstack_config.h (obex/ first in
 # the include path), never modified.
