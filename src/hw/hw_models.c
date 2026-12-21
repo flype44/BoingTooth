@@ -39,6 +39,22 @@ static const struct HWModelEntry hw_models[] =
 
     { HW_REVTYPE_CM4,      HW_MODEL_CM4,      HW_SOC_BCM2711, (CONST_STRPTR)"Raspberry Pi Compute Module 4",
       HW_PWR_EXPANDER, 0, 0, PIN_NONE, 0, 1, 0x07F5, HW_IRQ_GIC, 153, 32, 3000000UL },
+
+    /* BCM2712: a 16550 UART (32-byte FIFOs), BT_ON on GPIO 29 of the brcmstb
+       "gio" block, separate from WL_ON (GPIO 28); no LPO to start, no DMA (the
+       DMA4 engine is not used); GIC SPI 276 = id 308. The device tree gives the
+       pin, the interrupt and the addresses; the rows are the fallback. */
+    { HW_REVTYPE_PI5B,     HW_MODEL_PI5B,     HW_SOC_BCM2712, (CONST_STRPTR)"Raspberry Pi 5",
+      HW_PWR_GIO, HW_PIN_BCM2712_BT, 0, PIN_NONE, 0, 1, 0, HW_IRQ_GIC, HW_IRQ_UART_BCM2712, 32, 3000000UL },
+
+    { HW_REVTYPE_CM5,      HW_MODEL_CM5,      HW_SOC_BCM2712, (CONST_STRPTR)"Raspberry Pi Compute Module 5",
+      HW_PWR_GIO, HW_PIN_BCM2712_BT, 0, PIN_NONE, 0, 1, 0, HW_IRQ_GIC, HW_IRQ_UART_BCM2712, 32, 3000000UL },
+
+    { HW_REVTYPE_CM5LITE,  HW_MODEL_CM5LITE,  HW_SOC_BCM2712, (CONST_STRPTR)"Raspberry Pi Compute Module 5 Lite",
+      HW_PWR_GIO, HW_PIN_BCM2712_BT, 0, PIN_NONE, 0, 1, 0, HW_IRQ_GIC, HW_IRQ_UART_BCM2712, 32, 3000000UL },
+
+    { HW_REVTYPE_PI500,    HW_MODEL_PI500,    HW_SOC_BCM2712, (CONST_STRPTR)"Raspberry Pi 500",
+      HW_PWR_GIO, HW_PIN_BCM2712_BT, 0, PIN_NONE, 0, 1, 0, HW_IRQ_GIC, HW_IRQ_UART_BCM2712, 32, 3000000UL },
 };
 
 #define HW_N_MODELS ((UBYTE)(sizeof(hw_models) / sizeof(hw_models[0])))
@@ -70,6 +86,8 @@ UBYTE hw_model_soc_from_revision(ULONG revision)
             return HW_SOC_BCM2837;
         case HW_REV_PROC_BCM2711:
             return HW_SOC_BCM2711;
+        case HW_REV_PROC_BCM2712:
+            return HW_SOC_BCM2712;
         default:
             return HW_SOC_UNKNOWN;
     }

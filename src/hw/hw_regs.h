@@ -113,6 +113,66 @@
 #define UART_DMACR_TXDMAE   (1UL << 1)
 #define UART_DMACR_ONERR    (1UL << 2)
 
+/* ---- 16550 UART of the BCM2712 (brcm,bcm7271-uart): reg-shift 2, 32-bit
+   access, 8 registers in 0x20 bytes (Linux 8250_bcm7271.c, 8250_port.c
+   PORT_BCM7271: 32-byte FIFOs, auto RTS/CTS through MCR.AFE) ---- */
+#define NS_RBR          0x00    /* read, DLAB 0 */
+#define NS_THR          0x00    /* write, DLAB 0 */
+#define NS_DLL          0x00    /* DLAB 1 */
+#define NS_IER          0x04    /* DLAB 0 */
+#define NS_DLM          0x04    /* DLAB 1 */
+#define NS_IIR          0x08    /* read */
+#define NS_FCR          0x08    /* write */
+#define NS_LCR          0x0C
+#define NS_MCR          0x10
+#define NS_LSR          0x14
+#define NS_MSR          0x18
+#define NS_SCR          0x1C
+#define NS_FIFO_SIZE    32
+
+#define NS_IER_RDI      0x01    /* receive data and character timeout */
+#define NS_IER_THRI     0x02    /* transmitter FIFO empty */
+#define NS_IER_RLSI     0x04    /* receiver line status (errors) */
+#define NS_IIR_NO_INT   0x01
+#define NS_IIR_ID       0x0E
+#define NS_IIR_RLS      0x06
+#define NS_IIR_RDA      0x04
+#define NS_IIR_TIMEOUT  0x0C
+#define NS_IIR_THRE     0x02
+#define NS_FCR_ENABLE   0x01
+#define NS_FCR_CLR_RX   0x02
+#define NS_FCR_CLR_TX   0x04
+#define NS_FCR_TRIG_16  0x80    /* rxtrig_bytes {1, 8, 16, 30}: 16, half of the FIFO */
+#define NS_LCR_8N1      0x03
+#define NS_LCR_DLAB     0x80
+#define NS_MCR_DTR      0x01
+#define NS_MCR_RTS      0x02
+#define NS_MCR_LOOP     0x10
+#define NS_MCR_AFE      0x20
+#define NS_LSR_DR       0x01
+#define NS_LSR_OE       0x02
+#define NS_LSR_PE       0x04
+#define NS_LSR_FE       0x08
+#define NS_LSR_BI       0x10
+#define NS_LSR_THRE     0x20
+#define NS_LSR_TEMT     0x40
+#define NS_LSR_ERRORS   0x1E
+#define NS_MSR_CTS      0x10
+
+/* ---- BCM2712 brcmstb "gio" GPIO block (Linux gpio-brcmstb.c): banks of 32
+   pins at a stride of 0x20; IODIR 1 = input ---- */
+#define GIO_ODEN        0x00
+#define GIO_DATA        0x04
+#define GIO_IODIR       0x08
+#define GIO_BANK_STRIDE 0x20
+#define GIO_MAX_PIN     63
+
+/* ---- BCM2712 pin controller (Linux pinctrl-bcm2712.c): 4-bit function
+   fields, 8 pins a register; 2-bit pulls, encoded as GPIO_PULL_* below. The
+   C0 and D0 steppings place the fields differently (hw_bcm2712.c). ---- */
+#define PCTL_FSEL_GPIO  0
+#define PCTL_PULL_MASK  3UL
+
 /* ---- GPIO ---- */
 #define GPIO_GPFSEL0    0x00
 #define GPIO_GPFSEL3    0x0C
@@ -154,6 +214,13 @@
 #define HW_PIN_RXD      33
 #define HW_PIN_LPO      43
 #define HW_PIN_ZERO2W_BT 42     /* Zero 2 W BT_REG_ON */
+
+/* BCM2712: the Bluetooth UART on GPIO 24..27 (uart0), BT_ON on gio GPIO 29 */
+#define HW_PIN_BCM2712_RTS  24
+#define HW_PIN_BCM2712_CTS  25
+#define HW_PIN_BCM2712_TXD  26
+#define HW_PIN_BCM2712_RXD  27
+#define HW_PIN_BCM2712_BT   29
 
 /* ---- CPRMAN, GPCLK2 (LPO 32.768 kHz) ---- */
 #define CM_GP2CTL       0x80
@@ -249,6 +316,7 @@
 #define ARMCTRL_BIT(irq)         (1UL << ((irq) & 31))
 #define ARMCTRL_IRQ(bank, bit)   ((((bank) & 3U) << 5) | ((bit) & 31U))
 #define HW_IRQ_UART0_ARMCTRL     ARMCTRL_IRQ(2, 25)     /* 0x59 */
+#define HW_IRQ_UART_BCM2712      308                    /* GIC SPI 276 */
 #define HW_GIC_SPI_BASE          32U                    /* GIC id = cell1 + 32 */
 
 /* ---- System timer ---- */
@@ -286,6 +354,7 @@
 #define HW_REV_PROC_BCM2836         1
 #define HW_REV_PROC_BCM2837         2
 #define HW_REV_PROC_BCM2711         3
+#define HW_REV_PROC_BCM2712         4
 
 #define HW_REVTYPE_PI3B             0x08
 #define HW_REVTYPE_PI3BPLUS         0x0D
@@ -293,6 +362,10 @@
 #define HW_REVTYPE_PI4B             0x11
 #define HW_REVTYPE_ZERO2W           0x12
 #define HW_REVTYPE_CM4              0x14
+#define HW_REVTYPE_PI5B             0x17
+#define HW_REVTYPE_CM5              0x18
+#define HW_REVTYPE_PI500            0x19
+#define HW_REVTYPE_CM5LITE          0x1A
 
 /* ---- UART clock ---- */
 #define HW_UART_CLOCK_MAX           48000000UL      /* never request more */

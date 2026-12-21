@@ -3,11 +3,13 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 /*
- * PL011 UART0 driver (design P1-hardware.md sections 10 and 11): open and
+ * Bluetooth UART driver (design P1-hardware.md sections 10 and 11): open and
  * close, baud changes, the loopback self-test, the choice of back end per
  * direction (DMA, interrupts, polling), demotion at run time, and the block
  * API with its service routine. Everything here runs on the BT task, except
- * where hw_private.h says "any context".
+ * where hw_private.h says "any context". The registers are reached through
+ * hw.u (hw_pl011.c, hw_ns16550.c); only the DMA paths, which exist on the
+ * PL011 alone, write its DMACR directly.
  *
  * Completions are only ever reported from hw_service(); the API calls start
  * the hardware or record a request and wake the run loop.
@@ -36,18 +38,18 @@ static void hw_uart_kick(void)
         Signal(hw.task, 1UL << hw.sig_kick);
 }
 
-/* Wait until (FR & mask) == want, at most us microseconds */
-static BOOL hw_fr_wait(ULONG mask, ULONG want, ULONG us)
+/* Wait for a HW_UW_* condition, at most us microseconds */
+BOOL hw_u_wait(UBYTE cond, ULONG us)
 {
     ULONG start = hw_time_us();
 
     do
     {
-        if ((HW_RD(UART_FR) & mask) == want)
+        if (hw.u->test(cond))
             return TRUE;
     } while ((ULONG)(hw_time_us() - start) < us);
 
-    return (HW_RD(UART_FR) & mask) == want;
+    return hw.u->test(cond);
 }
 
 /* Empty the receive FIFO with the CPU (bounded) */
@@ -55,8 +57,14 @@ static void hw_fifo_drain(void)
 {
     UWORD guard = 128;
 
-    while (!(HW_RD(UART_FR) & UART_FR_RXFE) && guard--)
-        (void)HW_RD(UART_DR);
+    while (hw.u->test(HW_UW_RX_READY) && guard--)
+        (void)hw.u->rx_get();
+}
+
+/* Highest reference clock the UART may run from */
+static ULONG hw_clock_ceiling(void)
+{
+    return hw.u->clock_target != 0 ? HW_UART_CLOCK_MAX : hw.plat.uart_clock_dt;
 }
 
 /* What P2 may request with the current setup (same rule as hw_power.c) */
@@ -66,8 +74,8 @@ static ULONG hw_calc_max_baud(void)
 
     if (limit > HW_BAUD_LIMIT)
         limit = HW_BAUD_LIMIT;
-    if (limit > HW_UART_CLOCK_MAX / 16)
-        limit = HW_UART_CLOCK_MAX / 16;
+    if (limit > hw_clock_ceiling() / 16)
+        limit = hw_clock_ceiling() / 16;
 
     if (!hw.flow_active)
     {
@@ -80,48 +88,24 @@ static ULONG hw_calc_max_baud(void)
     return limit;
 }
 
-/* Program the divisors and line control for clock and baud; the UART is off */
-static BOOL hw_uart_program(ULONG clock, ULONG baud)
-{
-    UWORD ibrd;
-    UBYTE fbrd;
+/* ---- UART initialisation (design 10.3) ---- */
 
-    if (!hw_baud_divisors(clock, baud, &ibrd, &fbrd, NULL))
-        return FALSE;
-
-    HW_WR(UART_IBRD, ibrd);
-    HW_WR(UART_FBRD, fbrd);
-    HW_WR(UART_LCRH, UART_LCRH_8N1_FIFO);       /* written last: it latches the divisors */
-    return TRUE;
-}
-
-/* ---- PL011 initialisation (design 10.3) ---- */
-
-static BTErr hw_pl011_init(ULONG baud)
+static BTErr hw_uart_hw_init(ULONG baud)
 {
     ULONG clock = 0;
     BTErr err;
 
-    HW_WR(UART_IMSC, 0);
-    HW_WR(UART_DMACR, 0);
-    HW_WR(UART_CR, 0);
-
-    if (!hw_fr_wait(UART_FR_BUSY, 0, 10000))
+    if (!hw.u->reset())
         return BTERR_TIMEOUT;
 
-    HW_WR(UART_LCRH, 0);                        /* flushes both FIFOs */
-    HW_WR(UART_ICR, UART_INT_ALL);
-    HW_WR(UART_RSRECR, 0);
-
-    err = hw_uart_clock_ensure(baud, &clock);
+    err = hw.u->clock(baud, &clock);
     if (err != BT_OK)
         return err;
 
-    if (!hw_uart_program(clock, baud))
+    if (!hw.u->program(clock, baud))
         return BTERR_UNSUPPORTED;
 
-    HW_WR(UART_IFLS, UART_IFLS_HALF);
-    HW_WR(UART_CR, UART_CR_UARTEN | UART_CR_TXE | UART_CR_RXE);
+    hw.u->mode(HW_UM_ON);
 
     hw.baud = baud;
     hw.uart_clock = clock;
@@ -133,7 +117,6 @@ static BTErr hw_pl011_init(ULONG baud)
 static void hw_uart_selftest(void)
 {
     static const UBYTE pattern[SELFTEST_PATTERN_LEN] = { 0xA5, 0x5A, 0x00, 0xFF, 0x01, 0x80, 0x7E };
-    const ULONG cr_test = UART_CR_UARTEN | UART_CR_TXE | UART_CR_RXE | UART_CR_LBE;
     BOOL need_loop, need_irq, need_dma;
     UBYTE buf[16];
     UWORD n;
@@ -157,15 +140,15 @@ static void hw_uart_selftest(void)
 
     /* Flow control off, nothing reaches the board */
     hw_gpio_isolate_tx(TRUE);
-    HW_WR(UART_IMSC, 0);
-    HW_WR(UART_CR, cr_test);
+    hw.u->int_set(0);
+    hw.u->mode(HW_UM_ON | HW_UM_LOOP);
     hw_fifo_drain();
 
     /* 1. CPU loopback */
     if (need_loop)
     {
-        HW_WR(UART_DR, 0xA5);
-        if (hw_fr_wait(UART_FR_RXFE, 0, SELFTEST_LOOP_US) && (HW_RD(UART_DR) & 0xFFF) == 0xA5)
+        hw.u->tx_put(0xA5);
+        if (hw_u_wait(HW_UW_RX_READY, SELFTEST_LOOP_US) && (hw.u->rx_get() & 0xFFF) == 0xA5)
             hw.flags |= HWF_ST_LOOPBACK;
         hw.flags |= HWF_SELFTEST_DONE;
 
@@ -183,16 +166,16 @@ static void hw_uart_selftest(void)
 
         hw_pio_rx_reset();
         hw.rx_masked = 0;
-        HW_WR(UART_ICR, UART_INT_ALL);
-        HW_WR(UART_IMSC, UART_INT_RXIM | UART_INT_RTIM);
-        HW_WR(UART_DR, 0x5A);
+        hw.u->int_ack(~0UL);
+        hw.u->int_set(HW_UI_RX);
+        hw.u->tx_put(0x5A);
 
         t0 = hw_time_us();
         while ((ULONG)(hw_time_us() - t0) < SELFTEST_IRQ_US && hw.stats.irq_count == before)
             ;
         hw_delay_us(200);                       /* let the handler finish draining */
 
-        HW_WR(UART_IMSC, 0);
+        hw.u->int_set(0);
         n = hw_pio_rx_copy(buf, sizeof(buf));
         if (hw.stats.irq_count != before && n == 1 && buf[0] == 0x5A)
             hw.flags |= HWF_ST_IRQ;
@@ -201,7 +184,7 @@ static void hw_uart_selftest(void)
                    (unsigned long)(hw.stats.irq_count - before), (unsigned)n);
 
         hw_fifo_drain();
-        HW_WR(UART_ICR, UART_INT_ALL);
+        hw.u->int_ack(~0UL);
         hw_pio_rx_reset();
         SetSignal(0, 1UL << hw.sig_kick);
         st_irq_done = 1;
@@ -217,7 +200,7 @@ static void hw_uart_selftest(void)
 
         hw_dma_rx_start();
         for (i = 0; i < SELFTEST_PATTERN_LEN; i++)
-            HW_WR(UART_DR, pattern[i]);
+            hw.u->tx_put(pattern[i]);
 
         n = 0;
         t0 = hw_time_us();
@@ -252,8 +235,8 @@ static void hw_uart_selftest(void)
                 if (!done)
                     done = hw_dma_tx_poll();
 
-                while (!(HW_RD(UART_FR) & UART_FR_RXFE) && got < sizeof(buf))
-                    buf[got++] = (UBYTE)(HW_RD(UART_DR) & UART_DR_DATA);
+                while (hw.u->test(HW_UW_RX_READY) && got < sizeof(buf))
+                    buf[got++] = (UBYTE)(hw.u->rx_get() & UART_DR_DATA);
 
                 if (done && got >= SELFTEST_PATTERN_LEN)
                     break;
@@ -279,10 +262,10 @@ static void hw_uart_selftest(void)
     }
 
 out:
-    HW_WR(UART_IMSC, 0);
-    HW_WR(UART_CR, UART_CR_UARTEN | UART_CR_TXE | UART_CR_RXE);
+    hw.u->int_set(0);
+    hw.u->mode(HW_UM_ON);
     hw_fifo_drain();
-    HW_WR(UART_ICR, UART_INT_ALL);
+    hw.u->int_ack(~0UL);
     hw_gpio_isolate_tx(FALSE);
 }
 
@@ -306,26 +289,25 @@ static void hw_uart_select(void)
     if (hw.tx_mode != HW_XFER_IRQ && hw.rx_mode != HW_XFER_IRQ)
         hw_irq_detach();
 
-    hw.cr_base = (UWORD)(UART_CR_UARTEN | UART_CR_TXE | UART_CR_RXE |
-                         (hw.flow_active ? (UART_CR_RTSEN | UART_CR_CTSEN) : 0));
+    hw.umode = (UWORD)(HW_UM_ON | (hw.flow_active ? HW_UM_FLOW : 0));
 
     if (hw.tx_mode == HW_XFER_DMA)
         dmacr |= UART_DMACR_TXDMAE;
-    HW_WR(UART_DMACR, dmacr);
+    hw.u->dma_ctl(dmacr);
 
     hw_pio_rx_reset();
     hw.rx_masked = 0;
     hw.last_rx_us = 0;
 
-    HW_WR(UART_CR, hw.cr_base);
+    hw.u->mode(hw.umode);
 
     if (hw.rx_mode == HW_XFER_DMA)
         hw_dma_rx_start();                      /* adds RXDMAE */
     else if (hw.rx_mode == HW_XFER_IRQ)
     {
         Disable();
-        HW_WR(UART_ICR, UART_INT_ALL);
-        HW_WR(UART_IMSC, UART_INT_RX_SET);
+        hw.u->int_ack(~0UL);
+        hw.u->int_set(HW_UI_RX | HW_UI_RXERR);
         Enable();
     }
 
@@ -357,7 +339,7 @@ static void hw_uart_demote(BOOL tx)
             if (hw_pio_tx_fill(&hw, 0))
                 hw.tx.done = 1;
             else
-                HW_WR(UART_IMSC, HW_RD(UART_IMSC) | UART_INT_TXIM);
+                hw_u_int_enable(HW_UI_TX, TRUE);
             Enable();
         }
     }
@@ -373,8 +355,8 @@ static void hw_uart_demote(BOOL tx)
         if (irq)
         {
             Disable();
-            HW_WR(UART_ICR, UART_INT_ALL);
-            HW_WR(UART_IMSC, HW_RD(UART_IMSC) | UART_INT_RX_SET);
+            hw.u->int_ack(~0UL);
+            hw_u_int_enable(HW_UI_RX | HW_UI_RXERR, TRUE);
             Enable();
         }
     }
@@ -386,11 +368,11 @@ static void hw_uart_demote(BOOL tx)
 
 static void hw_uart_undo(void)
 {
-    HW_WR(UART_IMSC, 0);
-    HW_WR(UART_DMACR, 0);
+    hw.u->int_set(0);
+    hw.u->dma_ctl(0);
     hw_dma_teardown();
     hw_irq_detach();
-    HW_WR(UART_CR, 0);
+    hw.u->mode(0);
     hw_timer_close();
     hw_reset_handler_remove();
 
@@ -446,9 +428,12 @@ BTErr hw_uart_open(ULONG baud)
     else
         hw.flags &= ~HWF_FLOW_ACTIVE;
 
-    hw_gpio_setup_uart(hw.flow_active);
+    if (hw.plat.soc == HW_SOC_BCM2712)
+        hw_bcm2712_setup_uart();
+    else
+        hw_gpio_setup_uart(hw.flow_active);
 
-    err = hw_pl011_init(baud);
+    err = hw_uart_hw_init(baud);
     if (err != BT_OK)
     {
         HW_LOG(BTLOG_ERROR, "UART init failed (%ld)", (long)err);
@@ -466,7 +451,8 @@ BTErr hw_uart_open(ULONG baud)
 
     hw.flags |= HWF_UART_OPEN;
 
-    HW_LOG(BTLOG_INFO, "UART open at %lu baud, TX %s, RX %s, flow control %s", (unsigned long)hw.baud,
+    HW_LOG(BTLOG_INFO, "%s UART open at %lu baud, TX %s, RX %s, flow control %s", hw.u->name,
+           (unsigned long)hw.baud,
            hw.tx_mode == HW_XFER_DMA ? "DMA" : hw.tx_mode == HW_XFER_IRQ ? "interrupts" : "polling",
            hw.rx_mode == HW_XFER_DMA ? "DMA" : hw.rx_mode == HW_XFER_IRQ ? "interrupts" : "polling",
            hw.flow_active ? "on" : "off");
@@ -485,11 +471,11 @@ void hw_uart_close(void)
     hw.tx.busy = 0;
     hw.tx.done = 0;
 
-    HW_WR(UART_IMSC, 0);
+    hw.u->int_set(0);
 
     /* Let the transmitter run empty (bounded: a stopped chip holds CTS) */
     if (!(hw.flags & HWF_QUIESCED))
-        hw_fr_wait(UART_FR_TXFE | UART_FR_BUSY, UART_FR_TXFE, 10000);
+        hw_u_wait(HW_UW_TX_IDLE, 10000);
 
     hw_uart_undo();
 
@@ -515,9 +501,9 @@ BTErr hw_uart_set_baud(ULONG baud)
         return BTERR_UNSUPPORTED;
 
     /* 1. Reachable? Nothing is touched if not. */
-    if (!hw_baud_divisors(clock, baud, NULL, NULL, NULL))
+    if (!hw.u->reachable(clock, baud))
     {
-        if (!hw_baud_divisors(HW_UART_CLOCK_TARGET, baud, NULL, NULL, NULL))
+        if (hw.u->clock_target == 0 || !hw.u->reachable(hw.u->clock_target, baud))
             return BTERR_UNSUPPORTED;
         need_clock = TRUE;
     }
@@ -531,20 +517,20 @@ BTErr hw_uart_set_baud(ULONG baud)
         hw_delay_us(100);
     }
 
-    if (!hw_fr_wait(UART_FR_TXFE | UART_FR_BUSY, UART_FR_TXFE, 10000))
+    if (!hw_u_wait(HW_UW_TX_IDLE, 10000))
         return BTERR_TIMEOUT;
 
     /* 3. Hold the peer: RTS deasserted for two characters at the old rate */
     if (hw.flow_active)
     {
-        HW_WR(UART_CR, hw.cr_base & ~(ULONG)(UART_CR_RTSEN | UART_CR_RTS));
+        hw.u->mode((UWORD)(hw.umode | HW_UM_HOLD));
         start = (2UL * 10UL * 1000000UL) / (old_baud != 0 ? old_baud : HW_BAUD_INIT);
         hw_delay_us(start < 100 ? 100 : (start > 2000 ? 2000 : start));
     }
 
     /* 4. Empty the receive FIFO into the current back end */
     if (hw.rx_mode == HW_XFER_DMA)
-        hw_fr_wait(UART_FR_RXFE, UART_FR_RXFE, 1000);
+        hw_u_wait(HW_UW_RX_EMPTY, 1000);
     else
     {
         Disable();
@@ -553,28 +539,28 @@ BTErr hw_uart_set_baud(ULONG baud)
     }
 
     /* 5. Off */
-    HW_WR(UART_CR, 0);
-    hw_fr_wait(UART_FR_BUSY, 0, 1000);
+    hw.u->mode(0);
+    hw_u_wait(HW_UW_NOT_BUSY, 1000);
 
     /* 6. New clock if needed, 7. divisors */
     err = BT_OK;
     if (need_clock)
-        err = hw_uart_clock_ensure(baud, &clock);
+        err = hw.u->clock(baud, &clock);
 
-    if (err != BT_OK || !hw_uart_program(clock, baud))
+    if (err != BT_OK || !hw.u->program(clock, baud))
     {
         if (err == BT_OK)
             err = BTERR_UNSUPPORTED;
 
-        hw_uart_program(hw.uart_clock, old_baud);       /* back to what worked */
-        HW_WR(UART_CR, hw.cr_base);
+        hw.u->program(hw.uart_clock, old_baud);         /* back to what worked */
+        hw.u->mode(hw.umode);
         return err;
     }
 
     /* 8. On */
     hw.uart_clock = clock;
     hw.baud = baud;
-    HW_WR(UART_CR, hw.cr_base);
+    hw.u->mode(hw.umode);
     MMIO_BARRIER();
 
     HW_LOG(BTLOG_INFO, "UART now %lu baud (clock %lu Hz)", (unsigned long)baud, (unsigned long)clock);
@@ -622,7 +608,7 @@ void hw_uart_send_block(const UBYTE *buf, UWORD len)
         if (hw_pio_tx_fill(&hw, 0))
             hw.tx.done = 1;
         else
-            HW_WR(UART_IMSC, HW_RD(UART_IMSC) | UART_INT_TXIM);
+            hw_u_int_enable(HW_UI_TX, TRUE);
         Enable();
     }
     else
@@ -717,7 +703,7 @@ BOOL hw_tx_progress(void)
             if (hw.tx_mode == HW_XFER_IRQ)
             {
                 Disable();
-                HW_WR(UART_IMSC, HW_RD(UART_IMSC) & ~UART_INT_TXIM);
+                hw_u_int_enable(HW_UI_TX, FALSE);
                 Enable();
             }
 
@@ -815,7 +801,7 @@ void hw_service(ULONG sigs)
         if (hw.rx_mode == HW_XFER_IRQ && hw.rx_masked && hw_pio_rx_free() >= HW_SOFTRING_SIZE / 4)
         {
             Disable();
-            HW_WR(UART_IMSC, HW_RD(UART_IMSC) | UART_INT_RXIM | UART_INT_RTIM);
+            hw_u_int_enable(HW_UI_RX, TRUE);
             hw.rx_masked = 0;
             Enable();
         }

@@ -4,10 +4,11 @@
 
 /*
  * Interrupt back end of the UART (design P1-hardware.md section 11.3, user
- * decision D16). How the PL011 interrupt reaches the 68k depends on the SoC:
+ * decision D16). How the UART interrupt reaches the 68k depends on the SoC:
  *
- *   BCM2711 (HW_IRQ_GIC)     a SPI of the GIC-400, delivered to a 68k handler
- *                            by gic400.library (>= 1.3).
+ *   BCM2711, BCM2712         a SPI of the GIC-400, delivered to a 68k handler
+ *   (HW_IRQ_GIC)             by gic400.library (>= 1.3); the 16550 of the
+ *                            BCM2712 is GIC id 308.
  *   BCM2837 (HW_IRQ_ARMCTRL) a GPU interrupt of the legacy ARM controller;
  *                            Emu68 turns any ARM interrupt into INTB_EXTER, so
  *                            the handler is a server of that chain and the
@@ -15,7 +16,7 @@
  *                            the same path VideoCore.card uses for the HDMI
  *                            vertical blank.
  *
- * The UART raises nothing while IMSC is 0, so the server may be installed
+ * The UART raises nothing while its mask is 0, so the server may be installed
  * before anything is enabled. Whether the interrupt really arrives is decided
  * by the self-test in hw_uart.c, not here.
  */
@@ -114,7 +115,7 @@ void hw_irq_detach(void)
     if (!hw.irq_attached)
         return;
 
-    HW_WR(UART_IMSC, 0);
+    hw.u->int_set(0);
 
     if (hw.plat.irq_kind == HW_IRQ_GIC)
     {
@@ -135,11 +136,6 @@ void hw_irq_detach(void)
     }
 
     hw.irq_attached = 0;
-}
-
-void hw_irq_set_mask(UWORD imsc)
-{
-    HW_WR(UART_IMSC, imsc);
 }
 
 void hw_irq_quiesce(void)
@@ -167,14 +163,16 @@ void hw_irq_quiesce(void)
  */
 ULONG hw_irq_handler(REGARG(struct HWState *hs, "a1"))
 {
-    ULONG mis = rd32le(HW_UART_REG(UART_MIS));
+    ULONG raw = hs->u->int_raw();
+    UWORD src;
 
-    if (mis == 0)
+    if (raw == 0)
         return 0;                       /* not ours: INTB_EXTER is a shared chain */
 
     hs->stats.irq_count++;
+    src = hs->u->int_sources(raw);
 
-    if (mis & UART_INT_RX_ANY)
+    if (src & HW_UI_RX)
     {
         hw_pio_rx_drain(hs);
 
@@ -182,26 +180,23 @@ ULONG hw_irq_handler(REGARG(struct HWState *hs, "a1"))
         {
             /* The ring is full: stop the receive interrupts until the task has
                made room (it unmasks them) */
-            HW_WR(UART_IMSC, HW_RD(UART_IMSC) & ~(UART_INT_RXIM | UART_INT_RTIM));
+            hw_u_int_enable(HW_UI_RX, FALSE);
             hs->rx_masked = 1;
         }
     }
 
-    if (mis & UART_INT_TXIM)
+    if (src & HW_UI_TX)
     {
         if (!hs->tx.busy || hs->tx.done)
-        {
-            HW_WR(UART_IMSC, HW_RD(UART_IMSC) & ~UART_INT_TXIM);
-        }
+            hw_u_int_enable(HW_UI_TX, FALSE);
         else if (hw_pio_tx_fill(hs, 0))
         {
-            HW_WR(UART_IMSC, HW_RD(UART_IMSC) & ~UART_INT_TXIM);
+            hw_u_int_enable(HW_UI_TX, FALSE);
             hs->tx.done = 1;
         }
     }
 
-    /* RX and TX levels clear by themselves; the others need ICR */
-    HW_WR(UART_ICR, mis & UART_INT_EDGE);
+    hs->u->int_ack(raw);
 
     if (hs->task != NULL && hs->sig_kick >= 0)
         Signal(hs->task, 1UL << hs->sig_kick);

@@ -32,6 +32,11 @@ static BOOL   tx_busy;
 static BOOL   parking;
 static BOOL   park_cmd_active, park_cmd_done;
 
+/* Broadcom packet types of no length (Linux hci_bcm.c BCM_NULL_PKT, BCM_TYPE49_PKT, BCM_TYPE52_PKT) */
+#define BCM_NULL_PKT    0x00
+#define BCM_TYPE49_PKT  0x31
+#define BCM_TYPE52_PKT  0x34
+
 /* Broadcom Update_UART_Baud_Rate to 115200 (same encoding as chipset_bcm) */
 static const UBYTE park_cmd[] = { 0x01, 0x18, 0xFC, 0x06, 0x00, 0x00, 0x00, 0xC2, 0x01, 0x00 };
 
@@ -50,6 +55,10 @@ static void pu_hw_received(void)
            answer (issue #3): the supervisor re-opens the transport. */
         if (t == HCI_ACL_DATA_PACKET || t == HCI_SCO_DATA_PACKET || t == HCI_EVENT_PACKET) {
             port_info.rx_packets++;
+        } else if (t == BCM_NULL_PKT || t == BCM_TYPE49_PKT || t == BCM_TYPE52_PKT) {
+            /* Broadcom packets of no length, which Linux hci_bcm.c accepts and
+               drops: a BCM4345C0 sends a NULL byte after every inquiry (measured
+               on a CM5 Lite). H4 drops the byte too; no resynchronisation. */
         } else {
             if (bad_types != 0xFFFF)
                 bad_types++;

@@ -87,6 +87,7 @@ struct HWPinCfg { UBYTE pin; UBYTE fsel; UBYTE pull; UBYTE valid; };  /* pull: D
 struct HWPlatform
 {
     UBYTE  model, soc, src_uart, src_power, src_irq, src_dma, src_lpo, src_flow;
+    UBYTE  uart_kind;       /* HW_UART_*, from the SoC */
     ULONG  revision;
     CONST_STRPTR model_name;
 
@@ -110,6 +111,13 @@ struct HWPlatform
     struct HWPowerLine power, power_alt;   /* power_alt.kind == HW_PWR_NONE if absent */
     struct HWPinCfg pins[HW_PINCFG_COUNT]; /* 30 CTS, 31 RTS, 32 TXD, 33 RXD, 43 LPO */
     UBYTE  bd_dt[6]; UBYTE bd_dt_valid;    /* local-bd-address, converted to MSB-first */
+
+    /* BCM2712 only (hw_dt.c probe through /emu68/bcm2712-mmio, hw_bcm2712.c) */
+    ULONG  uart_clock_dt;   /* clock-frequency of the UART node: the 16550's fixed clock */
+    ULONG  gio_cpu;         /* brcmstb gio block that holds BT_ON */
+    ULONG  pinctrl_cpu;     /* pin controller of GPIO 0..53 */
+    UBYTE  pctl_d0_dt;      /* the device tree says D0 (compatible or gio bank widths) */
+    UBYTE  stepping;        /* layout in use: 'C' or 'D' (hw_bcm2712_init) */
 };
 
 /* ---- Model table entry (hw_models.c) ---- */
@@ -171,11 +179,65 @@ struct HWDma
     UBYTE  tx_error;                /* set by hw_dma_tx_poll(): demote TX */
 };
 
+/*
+ * The two UARTs behind one set of operations (hw_pl011.c, hw_ns16550.c). The
+ * transport code (hw_uart.c, hw_pio.c, hw_irq.c) says what it wants with the
+ * mode bits, the interrupt sources and the wait conditions below; each UART
+ * turns that into its own registers. Functions marked "any context" touch only
+ * registers.
+ */
+
+/* Line mode (hw.umode, HWUartOps.mode) */
+#define HW_UM_ON        0x01    /* transmitter and receiver on; 0 = UART off */
+#define HW_UM_FLOW      0x02    /* automatic RTS/CTS */
+#define HW_UM_RTS       0x04    /* RTS asserted while automatic flow control is off */
+#define HW_UM_HOLD      0x08    /* RTS deasserted, whatever the other bits say */
+#define HW_UM_LOOP      0x10    /* internal loopback, the pins see nothing */
+
+/* Interrupt sources, as the transport sees them */
+#define HW_UI_RX        0x01    /* data received, receive timeout */
+#define HW_UI_RXERR     0x02    /* overrun, break, framing, parity */
+#define HW_UI_TX        0x04    /* room in the transmit FIFO */
+
+/* Conditions for hw_u_wait() and HWUartOps.test */
+#define HW_UW_NOT_BUSY  0       /* the transmitter shifts nothing out */
+#define HW_UW_TX_IDLE   1       /* transmit FIFO empty and not busy */
+#define HW_UW_RX_EMPTY  2
+#define HW_UW_RX_READY  3
+
+struct HWUartOps
+{
+    const char *name;
+    BOOL  (*identify)(void);                    /* hw_init: is the UART there (logs why not) */
+    BOOL  (*was_enabled)(void);                 /* somebody enabled it before hw_init() */
+    BOOL  (*reset)(void);                       /* off, interrupts off, FIFOs flushed, 8N1; FALSE: busy */
+    BTErr (*clock)(ULONG baud, ULONG *clock);   /* a reference clock that reaches baud */
+    BOOL  (*reachable)(ULONG clock, ULONG baud);
+    BOOL  (*program)(ULONG clock, ULONG baud);  /* divisors, the UART off */
+    void  (*mode)(UWORD um);                    /* HW_UM_*; any context */
+    BOOL  (*test)(UBYTE cond);                  /* HW_UW_*; any context */
+    ULONG (*rx_get)(void);                      /* data | UART_DR_* error bits; any context */
+    BOOL  (*tx_full)(void);                     /* any context */
+    void  (*tx_put)(UBYTE c);                   /* any context */
+    BOOL  (*cts)(void);                         /* the peer lets us send */
+    void  (*int_set)(UWORD ui);                 /* the whole mask, HW_UI_*; any context */
+    UWORD (*int_get)(void);                     /* any context */
+    ULONG (*int_raw)(void);                     /* interrupt: what is pending, 0 if nothing */
+    UWORD (*int_sources)(ULONG raw);            /* HW_UI_* of a raw value */
+    void  (*int_ack)(ULONG raw);                /* clear what needs clearing after service */
+    void  (*dma_ctl)(ULONG dmacr);              /* PL011 DMACR bits; nothing without DMA */
+    ULONG clock_target;                         /* rate to ask the firmware for, 0: fixed clock */
+};
+
+extern const struct HWUartOps hw_pl011_ops;
+extern const struct HWUartOps hw_ns16550_ops;
+
 struct HWState
 {
     ULONG  flags;                   /* HWF_* */
     ULONG  policy;
     struct HWPlatform plat;
+    const struct HWUartOps *u;      /* chosen by hw_init() from the SoC */
     APTR   dt_base, mb_base;
     struct Library *gic_base;
     struct SignalSemaphore guard;   /* public "BoingTooth.hw", single instance */
@@ -187,7 +249,7 @@ struct HWState
     UBYTE  tx_mode, rx_mode;
     UBYTE  realtime;                /* hw_set_realtime() */
     UBYTE  flow_active;
-    UWORD  cr_base;                 /* CR value with UARTEN|TXE|RXE (+RTSEN|CTSEN) */
+    UWORD  umode;                   /* HW_UM_* of normal operation: ON, + FLOW or + RTS */
     HWUartCallback sent_cb, received_cb;
     struct HWRxReq rx;
     struct HWTxReq tx;
@@ -235,7 +297,8 @@ UBYTE        hw_model_soc_from_revision(ULONG revision);
 CONST_STRPTR hw_model_name(UBYTE model);
 
 /* ---- hw_dt.c ---- */
-BTErr hw_dt_probe(struct HWPlatform *p);
+BTErr hw_dt_probe(struct HWPlatform *p);        /* any SoC: picks the BCM2712 probe itself */
+BOOL  hw_dt_is_bcm2712(void);                   /* /emu68/bcm2712-mmio exists */
 ULONG hw_dt_bus_to_cpu(const struct HWPlatform *p, ULONG bus);
 ULONG hw_dt_bus_for_dma(const struct HWPlatform *p, ULONG cpu, ULONG len);
 
@@ -277,6 +340,12 @@ UBYTE  hw_lpo_check(void);
 BTErr  hw_uart_clock_ensure(ULONG baud, ULONG *clock);
 BOOL   hw_baud_divisors(ULONG clock, ULONG baud, UWORD *ibrd, UBYTE *fbrd, ULONG *actual);
 
+/* ---- hw_bcm2712.c ---- (pin controller and gio of the BCM2712) ---- */
+void   hw_bcm2712_init(struct HWPlatform *p);  /* checks the stepping on the registers */
+void   hw_bcm2712_setup_uart(void);            /* UART pins to uart0, with their pulls */
+void   hw_gio_write(UBYTE pin, BOOL high);     /* also makes the pin an output, level first */
+BOOL   hw_gio_read(UBYTE pin);                 /* the level, input or output */
+
 /* ---- hw_power.c ---- */
 void   hw_power_cts_probe(void);
 
@@ -290,7 +359,6 @@ void   hw_pio_rx_reset(void);
 /* ---- hw_irq.c ---- */
 BOOL   hw_irq_attach(void);
 void   hw_irq_detach(void);
-void   hw_irq_set_mask(UWORD imsc);                               /* under Disable() */
 void   hw_irq_quiesce(void);                                      /* any context */
 ULONG  hw_irq_handler(REGARG(struct HWState *hs, "a1"));          /* interrupt context */
 extern void hw_irq_stub(void);       /* asm: jsr hw_irq_handler; moveq #0,d0; rts (Z set) */
@@ -308,6 +376,15 @@ void   hw_dma_abort_all(void);                                    /* any context
 
 /* ---- hw_uart.c ---- (hw_uart_open/close/... are public in hw.h) ---- */
 BOOL   hw_tx_progress(void);                                      /* TX part of the service loop */
+BOOL   hw_u_wait(UBYTE cond, ULONG us);                           /* HW_UW_* within us; any context */
+
+/* Turn interrupt sources on or off in the current mask (caller: Disable() or interrupt) */
+static inline void hw_u_int_enable(UWORD ui, BOOL on)
+{
+    UWORD m = hw.u->int_get();
+
+    hw.u->int_set((UWORD)(on ? (m | ui) : (m & ~ui)));
+}
 
 /* ---- Register access helpers (CPU address from the platform) ---- */
 #define HW_UART_REG(off)    ((volatile void *)(hw.plat.uart_cpu + (off)))

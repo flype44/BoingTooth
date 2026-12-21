@@ -318,7 +318,7 @@ static LONG cmd_info(void)
     BT_Printf("Address    %s (%s)   Name: %s\n", (LONG)a, (LONG)addr_source(bi.bi_AddrSource),
            (LONG)bi.bi_Name);
     xfer = bi.bi_Transport;
-    BT_Printf("UART       PL011 at 0x%08lx, clock %lu Hz, %lu baud, ", (LONG)bi.bi_UartBase,
+    BT_Printf("UART       at 0x%08lx, clock %lu Hz, %lu baud, ", (LONG)bi.bi_UartBase,
            (LONG)bi.bi_UartClock, (LONG)bi.bi_Baud);
     if (xfer & (BTTRF_DMA_TX | BTTRF_DMA_RX))
         BT_Printf("DMA tx %ld / rx %ld", (LONG)bi.bi_DmaTx, (LONG)bi.bi_DmaRx);
@@ -328,7 +328,7 @@ static LONG cmd_info(void)
         BT_PutStr("polling");
     BT_PutStr("\n");
     if (bi.bi_PowerPin != 0xFF)
-        BT_Printf("Power      expander pin %ld%s%s%s\n", (LONG)bi.bi_PowerPin,
+        BT_Printf("Power      pin %ld%s%s%s\n", (LONG)bi.bi_PowerPin,
                (LONG)((bi.bi_PowerFlags & BTPWF_FROM_DT) ? " (device tree)" : ""),
                (LONG)((bi.bi_PowerFlags & BTPWF_SHARED) ? ", shared with Wi-Fi" : ""),
                (LONG)((bi.bi_PowerFlags & BTPWF_WAS_ON) ? ", was on" : ""));

@@ -126,11 +126,11 @@ void hw_quiesce(void)
         return;
 
     /* Registers and system-timer waits only */
-    HW_WR(UART_IMSC, 0);
-    HW_WR(UART_DMACR, 0);
+    hw.u->int_set(0);
+    hw.u->dma_ctl(0);
     hw_dma_abort_all();
     hw_irq_quiesce();
-    HW_WR(UART_CR, 0);
+    hw.u->mode(0);
     hw.flags |= HWF_QUIESCED;
 }
 
@@ -144,6 +144,62 @@ static ULONG hw_cpu_addr(const struct HWPlatform *p, ULONG bus)
     return v != 0 ? v : p->periph_cpu + (bus - HW_BUS_PERIPH_BASE);
 }
 
+/*
+ * BCM2712: the addresses come from the device tree alone (Emu68's windows);
+ * the table gives the rest. No LPO, no DMA, no firmware clock: the 16550 runs
+ * from the clock the tree names.
+ */
+static void hw_merge_bcm2712(const struct HWModelEntry *e)
+{
+    struct HWPlatform *p = &hw.plat;
+    BOOL table = FALSE;
+
+    if (p->fifo_depth == 0)
+        p->fifo_depth = NS_FIFO_SIZE;
+
+    if (p->src_irq != HW_SRC_DT)
+    {
+        p->irq_kind = HW_IRQ_GIC;
+        p->irq_number = (e != NULL) ? e->irq_number : HW_IRQ_UART_BCM2712;
+        p->src_irq = (e != NULL) ? HW_SRC_TABLE : HW_SRC_CONST;
+        table = table || e != NULL;
+    }
+
+    if (p->power.kind == HW_PWR_NONE && e != NULL && e->power_kind == HW_PWR_GIO && p->gio_cpu != 0)
+    {
+        p->power.kind = HW_PWR_GIO;
+        p->power.pin = e->power_pin;
+        p->power.active_high = 1;
+        p->src_power = HW_SRC_TABLE;
+        table = TRUE;
+    }
+
+    if (e != NULL && e->flow_wired && !p->flow_wired)
+    {
+        p->flow_wired = 1;
+        if (p->src_flow == HW_SRC_NONE)
+            p->src_flow = HW_SRC_TABLE;
+        table = TRUE;
+    }
+
+    p->lpo_needed = 0;
+    p->dma_mask = 0;
+    p->dma_cpu = 0;
+
+    if (p->dt_max_speed != 0)
+        p->max_speed = p->dt_max_speed;
+    else if (e != NULL)
+    {
+        p->max_speed = e->max_speed;
+        table = TRUE;
+    }
+    else
+        p->max_speed = HW_BAUD_LIMIT;
+
+    if (table)
+        hw.flags |= HWF_TABLE;
+}
+
 /* Fill what the device tree left open: table first, constants last. */
 static void hw_merge(const struct HWModelEntry *e)
 {
@@ -153,6 +209,12 @@ static void hw_merge(const struct HWModelEntry *e)
 
     if (p->soc == HW_SOC_UNKNOWN && e != NULL)
         p->soc = e->soc;
+
+    if (p->soc == HW_SOC_BCM2712)
+    {
+        hw_merge_bcm2712(e);
+        return;
+    }
 
     /* Peripheral window and blocks */
     if (p->periph_cpu == 0)
@@ -326,7 +388,7 @@ BTErr hw_init(void)
 {
     struct HWPlatform *p;
     const struct HWModelEntry *entry;
-    ULONG policy, rev = 0, id0, id1, part;
+    ULONG policy, rev = 0;
     BTErr err;
 
     if (hw.flags & HWF_INIT)
@@ -390,6 +452,18 @@ BTErr hw_init(void)
 
     hw_merge(entry);
 
+    if (p->soc == HW_SOC_BCM2712)
+    {
+        hw.u = &hw_ns16550_ops;
+        p->uart_kind = HW_UART_16550;
+        hw_bcm2712_init(p);
+    }
+    else
+    {
+        hw.u = &hw_pl011_ops;
+        p->uart_kind = HW_UART_PL011;
+    }
+
     if (p->src_uart == HW_SRC_DT)
         hw.flags |= HWF_DT_UART;
     if (p->src_power == HW_SRC_DT)
@@ -405,11 +479,16 @@ BTErr hw_init(void)
 
     HW_LOG(BTLOG_INFO, "board %s, revision 0x%08lx (type 0x%02lx), SoC %s, device tree %s",
            (const char *)p->model_name, (unsigned long)rev, (unsigned long)HW_REV_TYPE(rev),
-           p->soc == HW_SOC_BCM2711 ? "BCM2711" : p->soc == HW_SOC_BCM2837 ? "BCM2837" : "unknown",
+           p->soc == HW_SOC_BCM2712 ? "BCM2712" : p->soc == HW_SOC_BCM2711 ? "BCM2711" :
+           p->soc == HW_SOC_BCM2837 ? "BCM2837" : "unknown",
            (hw.flags & HWF_DT) ? "yes" : "no");
-    HW_LOG(BTLOG_INFO, "UART bus 0x%08lx cpu 0x%08lx (%s), FIFO %u, GPIO 0x%08lx, timer 0x%08lx",
-           (unsigned long)p->uart_bus, (unsigned long)p->uart_cpu, hw_src_name(p->src_uart),
-           (unsigned)p->fifo_depth, (unsigned long)p->gpio_cpu, (unsigned long)p->stimer_cpu);
+    HW_LOG(BTLOG_INFO, "UART %s bus 0x%08lx cpu 0x%08lx (%s), FIFO %u, GPIO 0x%08lx, timer 0x%08lx",
+           hw.u->name, (unsigned long)p->uart_bus, (unsigned long)p->uart_cpu, hw_src_name(p->src_uart),
+           (unsigned)p->fifo_depth, (unsigned long)(p->gio_cpu != 0 ? p->gio_cpu : p->gpio_cpu),
+           (unsigned long)p->stimer_cpu);
+    if (p->soc == HW_SOC_BCM2712)
+        HW_LOG(BTLOG_INFO, "BCM2712: UART clock %lu Hz, pin controller 0x%08lx (%c0)",
+               (unsigned long)p->uart_clock_dt, (unsigned long)p->pinctrl_cpu, (int)p->stepping);
     HW_LOG(BTLOG_INFO, "power: kind %u pin %u %s%s (%s), second line %u; LPO %s; flow wired %d (%s)",
            (unsigned)p->power.kind, (unsigned)p->power.pin, p->power.active_high ? "active high" : "active low",
            p->power.shared ? ", shared" : "", hw_src_name(p->src_power), (unsigned)p->power_alt.kind,
@@ -426,30 +505,13 @@ BTErr hw_init(void)
         goto fail;
     }
 
-    /*
-     * The PL011 identity: part number 0x011 in PeriphID0/1. On the BCM2711
-     * (Pi 4 B, CM4) the PrimeCell ID registers read 0 while the UART itself
-     * answers; there the UART node's arm,primecell-periphid decides, as it
-     * does for Linux. A part number other than 0 is never overridden.
-     */
-    id0 = rd32le(HW_UART_REG(UART_PERIPHID0)) & 0xFFUL;
-    id1 = rd32le(HW_UART_REG(UART_PERIPHID1)) & 0xFUL;
-    part = (id1 << 8) | id0;
-    if (part == 0 && p->dt_periphid != 0)
+    if (!hw.u->identify())
     {
-        part = p->dt_periphid & 0xFFFUL;
-        HW_LOG(BTLOG_INFO, "PL011 ID registers read 0; device tree arm,primecell-periphid 0x%08lx used",
-               (unsigned long)p->dt_periphid);
-    }
-    if (part != UART_PART_PL011)
-    {
-        HW_LOG(BTLOG_ERROR, "no PL011 at 0x%08lx (part 0x%03lx)", (unsigned long)p->uart_cpu,
-               (unsigned long)part);
         err = BTERR_HWFAIL;
         goto fail;
     }
 
-    if (HW_RD(UART_CR) & UART_CR_UARTEN)
+    if (hw.u->was_enabled())
     {
         hw.flags |= HWF_UART_BUSY_AT_INIT;
         HW_LOG(BTLOG_WARN, "the UART was already enabled before hw_init()");
@@ -533,6 +595,8 @@ void hw_get_info(struct HWInfo *info)
     info->dma_rx_ch = hw.dma.rx_ch;
     info->policy = (UBYTE)hw.policy;
     info->realtime = hw.realtime;
+    info->uart_kind = p->uart_kind;
+    info->stepping = p->stepping;
     info->stats = hw.stats;
 
     Permit();

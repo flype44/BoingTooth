@@ -40,11 +40,20 @@
 #define HW_MODEL_PIZERO2W   4
 #define HW_MODEL_PI4B       5
 #define HW_MODEL_CM4        6
+#define HW_MODEL_PI5B       7
+#define HW_MODEL_CM5        8
+#define HW_MODEL_CM5LITE    9
+#define HW_MODEL_PI500      10
 
 /* ---- SoC (HWInfo.soc) ---- */
 #define HW_SOC_UNKNOWN      0
 #define HW_SOC_BCM2837      1   /* Pi 3B, 3B+, 3A+, RP3A0 of the Zero 2 W */
 #define HW_SOC_BCM2711      2   /* Pi 4B, CM4 */
+#define HW_SOC_BCM2712      3   /* Pi 5, CM5, CM5 Lite, Pi 500 */
+
+/* ---- Bluetooth UART (HWInfo.uart_kind) ---- */
+#define HW_UART_PL011       0   /* BCM2837, BCM2711: ARM PL011 UART0 */
+#define HW_UART_16550       1   /* BCM2712: brcm,bcm7271-uart, a 16550 with auto RTS/CTS */
 
 /* ---- Transport back ends (HWInfo.tx_mode, rx_mode) ---- */
 #define HW_XFER_NONE        0   /* UART closed */
@@ -61,6 +70,7 @@
 #define HW_PWR_NONE         0
 #define HW_PWR_EXPANDER     1   /* firmware GPIO expander, through the mailbox */
 #define HW_PWR_SOCGPIO      2   /* SoC GPIO, direct register access */
+#define HW_PWR_GIO          3   /* BCM2712 brcmstb "gio" GPIO block, direct register access */
 
 /* ---- Power state (HWInfo.power_state) ---- */
 #define HW_PSTATE_UNKNOWN   0
@@ -69,7 +79,7 @@
 
 /* ---- LPO 32.768 kHz state (HWInfo.lpo_state) ---- */
 #define HW_LPO_UNCHECKED    0
-#define HW_LPO_NOT_NEEDED   1   /* the model has no LPO on GPIO 43 (Pi 4, CM4) */
+#define HW_LPO_NOT_NEEDED   1   /* the model has no LPO on GPIO 43 (Pi 4, CM4, BCM2712) */
 #define HW_LPO_RUNNING      2   /* found running, left alone */
 #define HW_LPO_PROGRAMMED   3   /* programmed by BoingTooth */
 #define HW_LPO_FAILED       4   /* programming did not take (GPCLK2 never busy) */
@@ -95,7 +105,7 @@
 #define HWF_POWER_WAS_ON    (1UL << 11) /* line already high at our first power-on */
 #define HWF_POWER_ALT       (1UL << 12) /* a second candidate line is driven (3A+) */
 #define HWF_UART_OPEN       (1UL << 13)
-#define HWF_UART_BUSY_AT_INIT (1UL << 14) /* PL011 was enabled before hw_init() */
+#define HWF_UART_BUSY_AT_INIT (1UL << 14) /* the UART was enabled before hw_init() */
 #define HWF_SELFTEST_DONE   (1UL << 15)
 #define HWF_ST_LOOPBACK     (1UL << 16) /* CPU loopback test passed */
 #define HWF_ST_IRQ          (1UL << 17) /* interrupt test passed */
@@ -126,7 +136,7 @@ struct HWStats
 {
     ULONG rx_bytes;         /* bytes delivered to receive_block buffers */
     ULONG tx_bytes;         /* bytes accepted by the transmitter */
-    ULONG rx_overrun;       /* PL011 OE: bytes lost in the FIFO */
+    ULONG rx_overrun;       /* OE: bytes lost in the FIFO */
     ULONG rx_framing;       /* FE */
     ULONG rx_parity;        /* PE */
     ULONG rx_break;         /* BE (break characters dropped) */
@@ -150,9 +160,9 @@ struct HWInfo
     ULONG          board_revision;  /* mailbox tag 0x00010002, 0 if unknown */
     CONST_STRPTR   model_name;      /* static string, valid while the device is loaded */
     ULONG          periph_cpu;      /* CPU address of the peripheral window (bus 0x7E000000) */
-    ULONG          uart_cpu;        /* PL011 UART0 CPU address */
-    ULONG          uart_bus;        /* PL011 UART0 bus address (DMA side) */
-    ULONG          uart_clock;      /* Hz, mailbox clock 2 */
+    ULONG          uart_cpu;        /* Bluetooth UART CPU address */
+    ULONG          uart_bus;        /* Bluetooth UART bus address (DMA side) */
+    ULONG          uart_clock;      /* Hz: mailbox clock 2 (PL011), device tree (16550) */
     ULONG          baud;            /* current baud, 0 if closed */
     ULONG          max_baud;        /* highest baud P2 should request with the current setup */
     UBYTE          power_pin;       /* expander offset (0..7) or SoC GPIO number */
@@ -169,6 +179,8 @@ struct HWInfo
     UBYTE          dma_rx_ch;       /* 0xFF if none */
     UBYTE          policy;          /* HW_POLICY_* in force */
     UBYTE          realtime;        /* hw_set_realtime() state */
+    UBYTE          uart_kind;       /* HW_UART_* */
+    UBYTE          stepping;        /* BCM2712 pin controller layout: 'C' (C0), 'D' (D0), 0 other SoCs */
     struct HWStats stats;
 };
 
@@ -193,7 +205,7 @@ void  hw_set_policy(ULONG policy);
 BTErr hw_power(BOOL on);
 BOOL  hw_power_shared(void);
 
-/* PL011. hw_uart_open must be called on the BT task (allocates signals there).
+/* The Bluetooth UART (PL011 or 16550). hw_uart_open must be called on the BT task (allocates signals there).
    The first open runs the loopback self-test and picks DMA, interrupts or
    polling per direction. */
 BTErr hw_uart_open(ULONG baud);

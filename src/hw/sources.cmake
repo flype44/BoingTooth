@@ -12,9 +12,12 @@ set(HW_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/hw_mbox.c
     ${CMAKE_CURRENT_LIST_DIR}/hw_time.c
     ${CMAKE_CURRENT_LIST_DIR}/hw_gpio.c
+    ${CMAKE_CURRENT_LIST_DIR}/hw_bcm2712.c
     ${CMAKE_CURRENT_LIST_DIR}/hw_clock.c
     ${CMAKE_CURRENT_LIST_DIR}/hw_power.c
     ${CMAKE_CURRENT_LIST_DIR}/hw_uart.c
+    ${CMAKE_CURRENT_LIST_DIR}/hw_pl011.c
+    ${CMAKE_CURRENT_LIST_DIR}/hw_ns16550.c
     ${CMAKE_CURRENT_LIST_DIR}/hw_pio.c
     ${CMAKE_CURRENT_LIST_DIR}/hw_irq.c
     ${CMAKE_CURRENT_LIST_DIR}/hw_dma.c

@@ -11,6 +11,12 @@
  * Emu68 rewrites the CPU side of /soc "ranges" to its own mapping of the
  * peripherals, so addresses obtained through hw_dt_bus_to_cpu() are the ones
  * the 68k side can use.
+ *
+ * The BCM2712 is different: its soc node keeps the 40-bit ARM addresses, and
+ * Emu68 publishes where it maps them in /emu68/bcm2712-mmio (one property per
+ * window: CPU address high, low, 68k address, size). dt_probe_bcm2712() finds
+ * the Bluetooth hardware from /aliases/bluetooth and goes through those
+ * windows; nothing there is at a fixed path.
  */
 
 #define __NOLIBBASE__
@@ -167,6 +173,217 @@ static APTR dt_find_by_phandle(APTR parent, ULONG ph)
             return c;
 
     return NULL;
+}
+
+/* ---- BCM2712 (Pi 5, CM5, Pi 500) ---- */
+
+#define DT_BCM2712_MMIO     "/emu68/bcm2712-mmio"
+#define DT_MAX_WINDOWS      8
+
+struct DTWindow
+{
+    ULONG cpu_hi, cpu_lo, m68k, size;
+};
+
+static void dt_read_bt(struct HWPlatform *p, APTR bt);
+
+static struct DTWindow dt_win[DT_MAX_WINDOWS];
+static UBYTE dt_n_win;
+static ULONG dt_soc_hi, dt_soc_lo;       /* CPU address of bus address 0 under the soc node */
+
+BOOL hw_dt_is_bcm2712(void)
+{
+    APTR key;
+
+    DeviceTreeBase = hw.dt_base;
+    if (DeviceTreeBase == NULL)
+        return FALSE;
+
+    key = DT_OpenKey((CONST_STRPTR)DT_BCM2712_MMIO);
+    if (key == NULL)
+        return FALSE;
+    DT_CloseKey(key);
+    return TRUE;
+}
+
+static void dt_read_windows(void)
+{
+    APTR key = DT_OpenKey((CONST_STRPTR)DT_BCM2712_MMIO);
+    APTR prop;
+
+    dt_n_win = 0;
+    if (key == NULL)
+        return;
+
+    for (prop = DT_GetProperty(key, NULL); prop != NULL; prop = DT_GetProperty(key, prop))
+    {
+        const ULONG *v = (const ULONG *)DT_GetPropValue(prop);
+
+        if (v != NULL && DT_GetPropLen(prop) == 16 && dt_n_win < DT_MAX_WINDOWS)
+        {
+            struct DTWindow *w = &dt_win[dt_n_win++];
+
+            w->cpu_hi = v[0];
+            w->cpu_lo = v[1];
+            w->m68k = v[2];
+            w->size = v[3];
+        }
+    }
+    DT_CloseKey(key);
+}
+
+/* 68k address of len bytes at a soc bus address, 0 if no window holds them */
+static ULONG dt_bus_to_m68k(ULONG bus, ULONG len)
+{
+    ULONG lo = dt_soc_lo + bus;
+    ULONG hi = dt_soc_hi + (lo < bus ? 1UL : 0UL);
+    UBYTE i;
+
+    for (i = 0; i < dt_n_win; i++)
+    {
+        const struct DTWindow *w = &dt_win[i];
+
+        if (hi == w->cpu_hi && lo >= w->cpu_lo && lo - w->cpu_lo + len <= w->size)
+            return w->m68k + (lo - w->cpu_lo);
+    }
+    return 0;
+}
+
+/* First compatible string of a node contains needle */
+static BOOL dt_compat_contains(APTR key, const char *needle)
+{
+    char buf[48];
+    ULONG i;
+
+    for (i = 0; dt_list_string(key, "compatible", i, buf, sizeof(buf)); i++)
+        if (dt_contains(buf, needle))
+            return TRUE;
+    return FALSE;
+}
+
+/* 68k address of the first reg of a node, 0 if not mapped */
+static ULONG dt_node_m68k(APTR key, ULONG len, ULONG *bus)
+{
+    ULONG v;
+
+    if (!dt_u32(key, "reg", 0, &v))
+        return 0;
+    if (bus != NULL)
+        *bus = v;
+    return dt_bus_to_m68k(v, len);
+}
+
+static BTErr dt_probe_bcm2712(struct HWPlatform *p)
+{
+    char path[DT_PATH_MAX];
+    APTR aliases, bt, uart, soc, c;
+    const char *alias;
+    const ULONG *cells;
+    ULONG len = 0, v;
+
+    dt_read_windows();
+    if (dt_n_win == 0)
+        return BTERR_NOTFOUND;
+
+    aliases = DT_OpenKey((CONST_STRPTR)"/aliases");
+    alias = dt_str(aliases, "bluetooth");
+    if (alias == NULL || alias[0] != '/' || strlen(alias) >= sizeof(path))
+    {
+        if (aliases != NULL)
+            DT_CloseKey(aliases);
+        return BTERR_NOTFOUND;
+    }
+    strcpy(path, alias);
+    DT_CloseKey(aliases);
+
+    bt = DT_OpenKey((CONST_STRPTR)path);
+    uart = (bt != NULL) ? DT_GetParent(bt) : NULL;
+    soc = (uart != NULL) ? DT_GetParent(uart) : NULL;
+    if (soc == NULL)
+    {
+        if (bt != NULL)
+            DT_CloseKey(bt);
+        return BTERR_NOTFOUND;
+    }
+
+    /* soc ranges <child(1) parent(2) size(1)>: where bus address 0 is */
+    cells = (const ULONG *)dt_prop(soc, "ranges", &len);
+    if (cells != NULL && len >= 16)
+    {
+        dt_soc_hi = cells[1];
+        dt_soc_lo = cells[2] - cells[0];
+    }
+
+    p->soc = HW_SOC_BCM2712;
+
+    /* The UART: a 16550 with a fixed clock */
+    if (dt_compat_contains(uart, "bcm7271-uart") || dt_compat_contains(uart, "ns16550"))
+    {
+        p->uart_cpu = dt_node_m68k(uart, 0x20, &p->uart_bus);
+        if (p->uart_cpu != 0)
+            p->src_uart = HW_SRC_DT;
+        if (dt_u32(uart, "clock-frequency", 0, &v))
+            p->uart_clock_dt = v;
+        p->fifo_depth = NS_FIFO_SIZE;
+
+        cells = (const ULONG *)dt_prop(uart, "interrupts", &len);
+        if (cells != NULL && len >= 3 * 4UL && cells[0] == 0)
+        {
+            p->irq_kind = HW_IRQ_GIC;
+            p->irq_number = (UWORD)(cells[1] + HW_GIC_SPI_BASE);
+            p->src_irq = HW_SRC_DT;
+        }
+
+        if (dt_has_prop(uart, "uart-has-rtscts") || dt_has_prop(bt, "uart-has-rtscts"))
+        {
+            p->flow_wired = 1;
+            p->src_flow = HW_SRC_DT;
+        }
+    }
+
+    /* BT_ON: shutdown-gpios <&gio pin flags> on the brcmstb GPIO block */
+    cells = (const ULONG *)dt_prop(bt, "shutdown-gpios", &len);
+    c = (cells != NULL && len >= 3 * 4UL) ? dt_find_by_phandle(soc, cells[0]) : NULL;
+    if (c != NULL && dt_compat_contains(c, "brcmstb-gpio") && cells[1] <= GIO_MAX_PIN)
+    {
+        p->gio_cpu = dt_node_m68k(c, 2 * GIO_BANK_STRIDE, NULL);
+        if (p->gio_cpu != 0)
+        {
+            p->power.kind = HW_PWR_GIO;
+            p->power.pin = (UBYTE)cells[1];
+            p->power.active_high = (cells[2] & 1UL) ? 0 : 1;
+            p->src_power = HW_SRC_DT;
+        }
+        /* The D0 tree overrides the bank widths to <32 4> */
+        if (dt_u32(c, "brcm,gpio-bank-widths", 1, &v) && v == 4)
+            p->pctl_d0_dt = 1;
+    }
+
+    /* The pin controller of GPIO 0..53, not the always-on one */
+    for (c = DT_GetChild(soc, NULL); c != NULL; c = DT_GetChild(soc, c))
+    {
+        if (dt_compat_contains(c, "bcm2712") && dt_compat_contains(c, "-pinctrl") && !dt_compat_contains(c, "aon"))
+        {
+            p->pinctrl_cpu = dt_node_m68k(c, 0x20, NULL);
+            if (dt_compat_contains(c, "d0-"))
+                p->pctl_d0_dt = 1;
+            break;
+        }
+    }
+
+    /* System timer, for hw_time.c */
+    for (c = DT_GetChild(soc, NULL); c != NULL; c = DT_GetChild(soc, c))
+    {
+        if (dt_has_string(c, "compatible", "brcm,bcm2835-system-timer"))
+        {
+            p->stimer_cpu = dt_node_m68k(c, 0x10, NULL);
+            break;
+        }
+    }
+
+    dt_read_bt(p, bt);
+    DT_CloseKey(bt);
+    return BT_OK;
 }
 
 /* ---- Address translation ---- */
@@ -663,6 +880,9 @@ BTErr hw_dt_probe(struct HWPlatform *p)
     DeviceTreeBase = hw.dt_base;
     if (DeviceTreeBase == NULL)
         return BTERR_NOTFOUND;
+
+    if (hw_dt_is_bcm2712())
+        return dt_probe_bcm2712(p);
 
     soc = DT_OpenKey((CONST_STRPTR)DT_SOC_PATH);
     if (soc == NULL)
